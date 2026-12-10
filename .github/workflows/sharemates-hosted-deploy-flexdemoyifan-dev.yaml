@@ -35,10 +35,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22.x'
-
       - uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.SHAREMATES_HOSTED_FLEXDEMOYIFAN_DEV__ROLE }}
@@ -95,6 +91,27 @@ jobs:
             exit 1
           fi
           echo "tooling ok"
+
+      # Builds on the Node the repository declares in engines.node, because a
+      # pinned version fails yarn's engine check as soon as a template moves on.
+      # A repository that declares none builds on the hosted function's own Node,
+      # and says so, rather than on whatever the runner happens to carry.
+      - name: Resolve the Node version
+        id: node
+        run: |
+          set -euo pipefail
+          DECLARED=$(jq -r '.engines.node // empty' package.json)
+          if [ -n "$DECLARED" ]; then
+            echo "package.json declares engines.node: $DECLARED"
+            echo "version=$DECLARED" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::package.json declares no engines.node, so this builds on Node 22, the version the hosted function runs."
+            echo "version=22.x" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ steps.node.outputs.version }}
 
       # Fetched rather than committed. The packaging is this service's code, not
       # the app's, and putting it in someone else's repository made it read as
@@ -218,16 +235,35 @@ jobs:
       # Proves the deploy rather than the upload. A 200 from the app's own
       # hostname is the only check that exercises the whole path: DNS, the
       # certificate, API Gateway, the adapter and the app's own server.
+      #
+      # A site with basic auth on answers 401 from its own server instead. In
+      # this stack only the app sends a Basic challenge (API Gateway, the adapter
+      # and our Worker send none), so a 401 carrying one is the same proof. The
+      # realm is not pinned, since a template fork may rename it. A bare 401 or
+      # anything else, 5xx and no answer included, is not proof.
       - name: Verify
         env:
           URL: ${{ vars.SHAREMATES_HOSTED_FLEXDEMOYIFAN_DEV__URL }}
         run: |
           set -euo pipefail
+          HEADERS="$RUNNER_TEMP/verify-headers.txt"
           for attempt in $(seq 1 10); do
-            STATUS=$(curl -sL -o /dev/null -w "%{http_code}" "$URL" || echo 000)
+            STATUS=$(curl -sL -o /dev/null -D "$HEADERS" -w "%{http_code}" "$URL" || echo 000)
             echo "attempt $attempt: $STATUS"
             [ "$STATUS" = "200" ] && exit 0
+            # Headers of the final response only, since -L dumps every hop.
+            if [ "$STATUS" = "401" ] && awk '
+                {
+                  line = tolower($0)
+                  sub(/\r$/, "", line)
+                  if (line ~ /^http\//) basic = 0
+                  if (line ~ /^www-authenticate:[[:space:]]*basic([[:space:]]|$)/) basic = 1
+                }
+                END { exit !basic }' "$HEADERS"; then
+              echo "the app answered with its basic-auth challenge, so it is serving"
+              exit 0
+            fi
             sleep 10
           done
-          echo "$URL never returned 200 after the deploy" >&2
+          echo "$URL never returned 200, or 401 with a Basic challenge, after the deploy" >&2
           exit 1
